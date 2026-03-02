@@ -124,7 +124,159 @@ switch($urlparts[1]) {
 		else fail(HTTP_INTERNAL_ERROR, ['error' => 'Internal database error.']);
 
 	case 'releases':
+		if(count($urlparts) < 3) fail(HTTP_BAD_REQUEST, ['reason' => 'Missing releases action.']);
+
 		switch($urlparts[2]) {
+			case 'new':
+				if(count($urlparts) !== 3) fail(HTTP_BAD_REQUEST);
+
+				validateMethod('PUT');
+
+				list($_POST, $parsedFiles) = request_parse_body();
+				if(!is_array($parsedFiles)) $parsedFiles = [];
+				if(!empty($_POST['at']) && empty($_REQUEST['at'])) $_REQUEST['at'] = $_POST['at'];
+
+				validateUserNotBanned();
+				validateActionTokenAPI();
+
+				$targetMod = $con->getRow(<<<SQL
+					SELECT a.*, m.*
+					FROM mods m
+					JOIN assets a ON a.assetId = m.assetId
+					WHERE m.modId = ?
+				SQL, [$modId]);
+				if(!$targetMod) fail(HTTP_NOT_FOUND, ['reason' => 'Target mod was not found.']);
+				if(!canEditAsset($targetMod, $user)) fail(HTTP_FORBIDDEN, ['reason' => 'You may not edit this mod.']);
+
+				$newData = ['text' => sanitizeHtml($_POST['text'] ?? '')];
+
+				$textLen = strlen($newData['text']);
+				if($textLen > 65535) { // TEXT column max length in assets.text
+					$sizeKb = floor($textLen / 1024);
+					$reason = "Excessive size ({$sizeKb}KB).";
+					if(contains($newData['text'], 'src="data:image')) $reason .= ' You cannot paste large images directly. If you need a large image, upload it to an external site and link to that.';
+					fail(HTTP_BAD_REQUEST, ['reason' => $reason]);
+				}
+
+				$uploadFile = $parsedFiles['file'] ?? $parsedFiles['newfile'] ?? $_FILES['file'] ?? $_FILES['newfile'] ?? null;
+				if(!$uploadFile) fail(HTTP_BAD_REQUEST, ['reason' => 'Release is missing a file.']);
+				if(!is_array($uploadFile) || !isset($uploadFile['tmp_name']) || is_array($uploadFile['tmp_name'])) {
+					fail(HTTP_BAD_REQUEST, ['reason' => 'Malformed file upload.']);
+				}
+
+				$processedFile = processFileUpload($uploadFile, ASSETTYPE_RELEASE, 0, $targetMod['modId']);
+				if($processedFile['status'] === 'error') fail(HTTP_BAD_REQUEST, ['reason' => 'Failed to process uploaded file: '.$processedFile['errormessage']]);
+
+				$uploadedFileId = intval($processedFile['fileid'] ?? 0);
+				$cleanupUploadedFile = function() use ($con, $config, $uploadedFileId) {
+					if(!$uploadedFileId) return;
+
+					include_once $config['basepath'] . 'lib/file.php';
+
+					$file = $con->getRow(<<<SQL
+						SELECT f.fileId, f.name, f.assetId, f.assetTypeId, f.cdnPath, IFNULL(d.hasThumbnail, 0) AS hasThumbnail
+						FROM files f
+						LEFT JOIN fileImageData d ON d.fileId = f.fileId
+						WHERE f.fileId = ?
+					SQL, [$uploadedFileId]);
+
+					if($file && !$file['assetId']) {
+						tryDeleteFiles([$file]);
+					}
+				};
+
+				$newCompatibleGameVersions = [];
+
+				if(($targetMod['category'] & CATEGORY__MASK) === CATEGORY_GAME_MOD) {
+					if($processedFile['modparse'] === 'error') {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => 'Failed to parse modinfo: '.$processedFile['parsemsg']]);
+					}
+
+					$newData['identifier'] = $processedFile['modid'];
+					$newData['version'] = intval($processedFile['modversion']);
+
+					if(in_array($newData['identifier'], ['game', 'creative', 'survival'])) {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => "This modid ('{$newData['identifier']}') is reserved."]);
+					}
+
+					$inUseBy = $con->getRow(<<<SQL
+						SELECT r.modId, r.version
+						FROM modReleases r
+						WHERE r.identifier = ? AND (r.modId != ? OR r.version = ?)
+						LIMIT 1
+					SQL, [$newData['identifier'], $targetMod['modId'], $newData['version']]);
+
+					if($inUseBy) {
+						$cleanupUploadedFile();
+
+						if($inUseBy['modId'] == $targetMod['modId'] && $inUseBy['version'] == $newData['version']) {
+							$rv = formatSemanticVersion(intval($newData['version']));
+							fail(HTTP_CONFLICT, ['reason' => "This version ($rv) of the mod has already been released."]);
+						}
+
+						fail(HTTP_CONFLICT, ['reason' => "This modid ('{$newData['identifier']}') is already in use by another mod."]);
+					}
+
+					$rawCompatibleGameVersions = $_POST['cgvs'] ?? null;
+					if($rawCompatibleGameVersions === null) {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => 'Missing compatible game versions.']);
+					}
+
+					if(!is_array($rawCompatibleGameVersions)) $rawCompatibleGameVersions = [$rawCompatibleGameVersions];
+
+					$newCompatibleGameVersions = array_filter(array_map('compileSemanticVersion', $rawCompatibleGameVersions));
+					if(!$newCompatibleGameVersions) {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => 'Missing compatible game versions.']);
+					}
+				}
+				else {
+					if(empty($_POST['modversion'])) {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => 'Missing version field.']);
+					}
+
+					$version = compileSemanticVersion($_POST['modversion']);
+					if($version === false) {
+						$cleanupUploadedFile();
+						fail(HTTP_BAD_REQUEST, ['reason' => 'Malformed version.']);
+					}
+
+					$newData['version'] = $version;
+				}
+
+				include_once($config['basepath'] . 'lib/edit-release.php');
+
+				$assetId = createNewRelease($targetMod, $newData, $newCompatibleGameVersions, [
+					'assetId' => 0,
+					'fileId' => $uploadedFileId,
+				]);
+
+				if(!$assetId) {
+					$cleanupUploadedFile();
+					fail(HTTP_INTERNAL_ERROR, ['reason' => 'Database error while creating release.']);
+				}
+
+				$createdRelease = $con->getRow(<<<SQL
+					SELECT releaseId, modId, identifier, version
+					FROM modReleases
+					WHERE assetId = ?
+				SQL, [$assetId]);
+				if(!$createdRelease) fail(HTTP_INTERNAL_ERROR, ['reason' => 'Could not load created release.']);
+
+				http_response_code(HTTP_CREATED);
+				good([
+					'modId' => intval($createdRelease['modId']),
+					'assetId' => intval($assetId),
+					'releaseId' => intval($createdRelease['releaseId']),
+					'identifier' => $createdRelease['identifier'],
+					'version' => formatSemanticVersion(intval($createdRelease['version'])),
+					'url' => '/edit/release/?assetid='.intval($assetId),
+				]);
+
 			case 'upload-limit':
 				if(count($urlparts) !== 3)   fail(HTTP_BAD_REQUEST);
 				
