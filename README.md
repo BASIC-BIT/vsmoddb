@@ -155,7 +155,16 @@ String example: http://mods.vintagestory.at/api/mod/carrycapacity
 
 ### /api/v2/mods/{modid}/releases/new `auth` `at`
 - `put`: Path arg `{modid}`
-	- `400`: Not implemented
+	- Args:
+		- Form field `at`: Action token.
+		- Form field `text`: Optional changelog html/text.
+		- Form field `file` (or `newfile`): Release attachment.
+		- Form field `cgvs[]`: Compatible game versions (required for game mods).
+	- `400`: Invalid action token or malformed request.
+	- `403`: Active user is currently restricted or has no permission to edit the target mod.
+	- `404`: Target mod does not exist.
+	- `409`: Identifier collision or duplicate game-mod version.
+	- `201`: Release successfully created.
 
 ### /api/v2/mods/{modid}/releases/{releaseid}/retraction `auth` `at`
 - `put`: 
